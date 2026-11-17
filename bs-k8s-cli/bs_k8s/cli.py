@@ -1,18 +1,21 @@
 """CLI 入口；仅使用 HTTP，不调用浏览器或执行集群内命令。"""
 
 import argparse
+import base64
+import binascii
 from datetime import datetime, timezone
 import getpass
 import json
 from pathlib import Path
 import sys
+from urllib.parse import urlsplit
 
 import yaml
 import requests
 
 from . import __version__
 from .client import (Client, K8sError, config_path, load_profile, private_json,
-                     read_private, redact, segment, clone)
+                     private_write, read_private, redact, segment, clone)
 from .operations import (WORKLOADS, apply_documents, deployment_history, guarded_patch,
                          image_operations, image_rows, rollback_operations,
                          rollout_state, wait_rollout, write)
@@ -68,8 +71,26 @@ def parser():
     tk.add_argument("--token-env")
     tk.add_argument("--token-stdin", action="store_true")
     add.add_argument("--ca-file")
+    add.add_argument("--client-cert")
+    add.add_argument("--client-key")
     add.add_argument("--api-prefix", default="")
     add.add_argument("--default", action="store_true")
+    imp = command("import-kubeconfig", "从 kubeconfig YAML 导入连接（支持客户端证书或 Token）", configs)
+    imp.add_argument("name")
+    kc_src = imp.add_mutually_exclusive_group()
+    kc_src.add_argument("--kubeconfig", default="~/.kube/config")
+    kc_src.add_argument("--kubeconfig-stdin", action="store_true")
+    imp.add_argument("--context")
+    imp.add_argument("--server", help="覆盖 kubeconfig 中的 cluster.server 地址")
+    imp.add_argument("--api-prefix", default="")
+    imp.add_argument("--default", action="store_true")
+    fetch = command("fetch-kubeconfig", "通过 KubeSphere 账号登录后自动拉取客户端证书并保存连接", configs)
+    fetch.add_argument("name")
+    fetch.add_argument("--from", dest="from_profile", help="来源 KubeSphere 连接别名，默认使用当前默认连接")
+    fetch.add_argument("--context")
+    fetch.add_argument("--server", help="覆盖返回的 cluster.server；未指定且为集群内地址时自动推算为来源主机:6443")
+    fetch.add_argument("--api-prefix", default="")
+    fetch.add_argument("--default", action="store_true")
     for name in ("use", "remove"):
         command(name, "设置默认连接" if name == "use" else "删除一个连接", configs).add_argument("name")
 
@@ -205,6 +226,182 @@ def one_document(filename):
     return docs[0]
 
 
+def _profile_auth_kind(profile):
+    if profile.get("client_cert"):
+        return "client_cert"
+    if profile.get("token") or profile.get("token_env"):
+        return "token"
+    if profile.get("password") or profile.get("password_env"):
+        return "password"
+    return "unknown"
+
+
+def _decode_b64_text(encoded, label):
+    try:
+        return base64.b64decode(encoded, validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        raise K8sError(f"kubeconfig 中的 {label} 不是有效的 Base64 UTF-8 数据") from None
+
+
+def _resolve_kube_pem(data_b64, file_val, base_dir, target_path, label):
+    if data_b64:
+        private_write(target_path, _decode_b64_text(data_b64, label))
+        return str(target_path)
+    if file_val:
+        src = Path(file_val).expanduser()
+        if not src.is_absolute():
+            src = (base_dir / src).resolve()
+        if not src.is_file():
+            raise K8sError(f"找不到 kubeconfig 引用的文件：{src}")
+        return str(src)
+    return None
+
+
+def _parse_kubeconfig_doc(raw, args, cfg_path, old, base_dir, *, fallback_server=None):
+    try:
+        doc = yaml.safe_load(raw)
+    except yaml.YAMLError:
+        raise K8sError("无法解析 kubeconfig YAML；未输出文件正文") from None
+    if not isinstance(doc, dict):
+        raise K8sError("kubeconfig 格式无效")
+
+    contexts = {c.get("name"): c.get("context", {}) for c in (doc.get("contexts") or []) if isinstance(c, dict)}
+    clusters = {c.get("name"): c.get("cluster", {}) for c in (doc.get("clusters") or []) if isinstance(c, dict)}
+    users = {u.get("name"): u.get("user", {}) for u in (doc.get("users") or []) if isinstance(u, dict)}
+
+    ctx_name = args.context or doc.get("current-context")
+    if not ctx_name or ctx_name not in contexts:
+        raise K8sError("kubeconfig 中找不到目标 context；请检查 current-context 或使用 --context")
+    ctx = contexts[ctx_name] or {}
+    cluster = clusters.get(ctx.get("cluster"))
+    user = users.get(ctx.get("user"))
+    if not isinstance(cluster, dict) or not isinstance(user, dict):
+        raise K8sError("kubeconfig context 缺少对应的 cluster 或 user")
+    if cluster.get("insecure-skip-tls-verify"):
+        raise K8sError("不支持 insecure-skip-tls-verify；请配置有效的 CA 证书")
+
+    server = args.server or cluster.get("server")
+    if not args.server and fallback_server and server:
+        host = urlsplit(server).hostname
+        if host in ("10.233.0.1", "127.0.0.1", "localhost", "kubernetes.default", "kubernetes.default.svc"):
+            server = fallback_server
+    if not server:
+        raise K8sError("kubeconfig cluster 缺少 server 地址")
+
+    profile = {
+        "mode": "kubernetes",
+        "url": server,
+        "api_prefix": args.api_prefix,
+        "verify_tls": True,
+    }
+    namespace = args.namespace or ctx.get("namespace") or old.get("namespace")
+    if namespace:
+        segment(namespace)
+        profile["namespace"] = namespace
+
+    certs_dir = cfg_path.parent / "certs"
+    ca_file = _resolve_kube_pem(
+        cluster.get("certificate-authority-data"),
+        cluster.get("certificate-authority"),
+        base_dir,
+        certs_dir / f"{args.name}-ca.crt",
+        "certificate-authority-data",
+    )
+    if ca_file:
+        profile["ca_file"] = ca_file
+
+    if user.get("exec") or user.get("auth-provider"):
+        raise K8sError("暂不支持 kubeconfig exec / auth-provider 插件认证")
+
+    has_cert = any(user.get(k) for k in ("client-certificate-data", "client-certificate", "client-key-data", "client-key"))
+    if has_cert:
+        client_cert = _resolve_kube_pem(
+            user.get("client-certificate-data"),
+            user.get("client-certificate"),
+            base_dir,
+            certs_dir / f"{args.name}-client.crt",
+            "client-certificate-data",
+        )
+        client_key = _resolve_kube_pem(
+            user.get("client-key-data"),
+            user.get("client-key"),
+            base_dir,
+            certs_dir / f"{args.name}-client.key",
+            "client-key-data",
+        )
+        if not client_cert or not client_key:
+            raise K8sError("kubeconfig 客户端证书与私钥必须成对提供")
+        profile["client_cert"] = client_cert
+        profile["client_key"] = client_key
+    elif user.get("token"):
+        profile["token"] = user["token"]
+    elif user.get("tokenFile"):
+        token_path = Path(user["tokenFile"]).expanduser()
+        if not token_path.is_absolute():
+            token_path = (base_dir / token_path).resolve()
+        if not token_path.is_file():
+            raise K8sError(f"找不到 tokenFile：{token_path}")
+        profile["token"] = token_path.read_text(encoding="utf-8").strip()
+    else:
+        raise K8sError("kubeconfig user 缺少支持的认证信息（client-certificate 或 token）")
+    return profile
+
+
+def _import_kubeconfig_profile(args, cfg_path, old):
+    if args.kubeconfig_stdin:
+        raw = sys.stdin.read()
+        base_dir = Path.cwd()
+    else:
+        kc_path = Path(args.kubeconfig).expanduser()
+        if not kc_path.is_file():
+            raise K8sError(f"找不到 kubeconfig 文件：{kc_path}")
+        try:
+            raw = kc_path.read_text(encoding="utf-8")
+        except OSError:
+            raise K8sError(f"无法读取 kubeconfig 文件：{kc_path}") from None
+        base_dir = kc_path.parent
+    return _parse_kubeconfig_doc(raw, args, cfg_path, old, base_dir)
+
+
+def _fetch_kubeconfig_profile(args, cfg_path, cfg, old):
+    profiles = cfg.get("profiles", {})
+    src_name = args.from_profile or cfg.get("default_profile")
+    src = profiles.get(src_name)
+    if not isinstance(src, dict):
+        raise K8sError("来源 KubeSphere 连接不存在；请用 --from 指定")
+    if src.get("mode", "kubesphere") != "kubesphere" or not src.get("username"):
+        raise K8sError("fetch-kubeconfig 仅支持从已配置账号的 kubesphere 连接拉取")
+    src_client = Client(src, name=src_name, config=cfg_path, timeout=args.timeout)
+    src_client.login()
+    raw = src_client.request(
+        "GET",
+        f"/kapis/resources.kubesphere.io/v1alpha2/users/{segment(src_client.resolved_username())}/kubeconfig",
+        text=True,
+    )
+    src_host = urlsplit(src["url"]).hostname
+    fallback_server = f"https://{src_host}:6443" if src_host else None
+    return _parse_kubeconfig_doc(raw, args, cfg_path, old, cfg_path.parent, fallback_server=fallback_server)
+
+
+def _apply_secret_input(profile, key, env_var, from_stdin):
+    if env_var:
+        profile[f"{key}_env"] = env_var
+        profile.pop(key, None)
+        return
+    if not from_stdin and (profile.get(key) or profile.get(f"{key}_env")):
+        return
+    if from_stdin:
+        value = sys.stdin.read().rstrip("\r\n")
+    elif sys.stdin.isatty():
+        value = getpass.getpass(f"{key}（无回显）: ")
+    else:
+        raise K8sError(f"非交互配置请使用 --{key}-env 或 --{key}-stdin")
+    if not value:
+        raise K8sError(f"{key} 不能为空")
+    profile[key] = value
+    profile.pop(f"{key}_env", None)
+
+
 def configure(args):
     path = Path(args.config).expanduser()
     cfg = read_private(path) if path.exists() else {"profiles": {}}
@@ -212,7 +409,8 @@ def configure(args):
     op = args.config_command
     if op == "list":
         emit({"default_profile": cfg.get("default_profile"), "profiles": [
-            {"name": name, **{key: profile[key] for key in ("url", "mode", "namespace", "api_prefix") if key in profile}}
+            {"name": name, "auth": _profile_auth_kind(profile),
+             **{key: profile[key] for key in ("url", "mode", "namespace", "api_prefix") if key in profile}}
             for name, profile in profiles.items()]}, args)
         return
     if op in ("use", "remove"):
@@ -224,6 +422,16 @@ def configure(args):
             profiles.pop(args.name)
             if cfg.get("default_profile") == args.name:
                 cfg.pop("default_profile", None)
+    elif op in ("import-kubeconfig", "fetch-kubeconfig"):
+        if not args.name or any(char in args.name for char in "/\\"):
+            raise K8sError("连接别名格式无效")
+        old = profiles.get(args.name, {})
+        profile = (_import_kubeconfig_profile(args, path, old) if op == "import-kubeconfig"
+                   else _fetch_kubeconfig_profile(args, path, cfg, old))
+        Client(profile, config=path)
+        profiles[args.name] = profile
+        if args.default or not cfg.get("default_profile"):
+            cfg["default_profile"] = args.name
     else:
         if not args.name or any(char in args.name for char in "/\\"):
             raise K8sError("连接别名格式无效")
@@ -235,35 +443,36 @@ def configure(args):
         if args.ca_file:
             profile["ca_file"] = str(Path(args.ca_file).expanduser().resolve())
         if args.mode == "kubesphere":
-            if args.token_env or args.token_stdin:
-                raise K8sError("KubeSphere 模式不使用 --token-env / --token-stdin")
+            if args.token_env or args.token_stdin or args.client_cert or args.client_key:
+                raise K8sError("KubeSphere 模式不使用 Token 或客户端证书")
             if args.username:
                 profile["username"] = args.username
             if not profile.get("username"):
                 raise K8sError("KubeSphere 连接需要 --username")
             key, env_var, from_stdin = "password", args.password_env, args.password_stdin
-            profile.pop("token", None)
-            profile.pop("token_env", None)
+            for field in ("token", "token_env", "client_cert", "client_key"):
+                profile.pop(field, None)
+            _apply_secret_input(profile, key, env_var, from_stdin)
         else:
             if args.password_env or args.password_stdin or args.username:
-                raise K8sError("原生 Kubernetes 模式只接受 Token")
-            key, env_var, from_stdin = "token", args.token_env, args.token_stdin
+                raise K8sError("原生 Kubernetes 模式只接受 Token 或客户端证书")
             for field in ("username", "password", "password_env"):
                 profile.pop(field, None)
-        if env_var:
-            profile[f"{key}_env"] = env_var
-            profile.pop(key, None)
-        elif from_stdin or not (profile.get(key) or profile.get(f"{key}_env")):
-            if from_stdin:
-                value = sys.stdin.read().rstrip("\r\n")
-            elif sys.stdin.isatty():
-                value = getpass.getpass(f"{key}（无回显）: ")
+            if args.client_cert or args.client_key:
+                if not args.client_cert or not args.client_key:
+                    raise K8sError("--client-cert 与 --client-key 必须成对使用")
+                if args.token_env or args.token_stdin:
+                    raise K8sError("客户端证书与 Token 认证请二选一")
+                profile["client_cert"] = str(Path(args.client_cert).expanduser().resolve())
+                profile["client_key"] = str(Path(args.client_key).expanduser().resolve())
+                profile.pop("token", None)
+                profile.pop("token_env", None)
             else:
-                raise K8sError(f"非交互配置请使用 --{key}-env 或 --{key}-stdin")
-            if not value:
-                raise K8sError(f"{key} 不能为空")
-            profile[key] = value
-            profile.pop(f"{key}_env", None)
+                key, env_var, from_stdin = "token", args.token_env, args.token_stdin
+                if env_var or from_stdin or not (profile.get("client_cert") and profile.get("client_key")):
+                    profile.pop("client_cert", None)
+                    profile.pop("client_key", None)
+                    _apply_secret_input(profile, key, env_var, from_stdin)
         Client(profile, config=path)  # 只校验连接格式，不发送网络请求。
         profiles[args.name] = profile
         if args.default or not cfg.get("default_profile"):
@@ -324,7 +533,7 @@ def run(args, client=None):
     if cmd == "login":
         client.login(force=args.refresh)
         if client.mode == "kubesphere":
-            value = client.request("GET", "/kapis/iam.kubesphere.io/v1alpha2/users/" + segment(client.profile["username"]))
+            value = client.request("GET", "/kapis/iam.kubesphere.io/v1alpha2/users/" + segment(client.resolved_username()))
             result = {"authenticated": True, "profile": args.profile, "state": value.get("status", {}).get("state"),
                       "role": value.get("metadata", {}).get("annotations", {}).get("iam.kubesphere.io/globalrole")}
         else:

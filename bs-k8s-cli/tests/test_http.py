@@ -168,6 +168,24 @@ class HttpTest(unittest.TestCase):
         client = self.client(mode="kubernetes", token="native-test-token")
         self.assertEqual(client.request("GET", "/readyz", text=True), "ok")
 
+    def test_native_client_cert_sets_session_cert_and_checks_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cert = Path(tmp) / "client.crt"
+            key = Path(tmp) / "client.key"
+            cert.write_text("CERT", encoding="utf-8")
+            key.write_text("KEY", encoding="utf-8")
+            key.chmod(0o600)
+            client = Client({"url": self.url, "mode": "kubernetes", "client_cert": str(cert), "client_key": str(key)},
+                            config=self.cfg)
+            client.login()
+            self.assertEqual(client.session.cert, (str(cert), str(key)))
+            key.chmod(0o644)
+            with self.assertRaises(K8sError):
+                Client({"url": self.url, "mode": "kubernetes", "client_cert": str(cert), "client_key": str(key)},
+                       config=self.cfg)
+            with self.assertRaises(K8sError):
+                Client({"url": self.url, "mode": "kubernetes", "client_cert": str(cert)}, config=self.cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,20 +29,24 @@ def config_path():
     return Path(os.environ.get("BS_K8S_CONFIG", "~/.config/bsq-k8s/config.json")).expanduser()
 
 
-def private_json(path, value):
-    """先写临时文件再替换，避免配置或会话只写了一半。"""
+def private_write(path, content):
+    """先写临时文件再替换，确保私有文件权限为 0600。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump(value, out, ensure_ascii=False, indent=2)
-            out.write("\n")
+            out.write(content)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def private_json(path, value):
+    """先写临时文件再替换，避免配置或会话只写了一半。"""
+    private_write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
 def read_private(path):
@@ -151,8 +155,29 @@ class Client:
         if prefix and (not prefix.startswith("/") or ".." in prefix or any(x in prefix for x in "?#%\\")):
             raise K8sError("api_prefix 必须是安全的绝对路径")
         self.prefix = prefix.rstrip("/")
+        self.client_cert, self.client_key = self._validate_client_cert(profile)
         self.resources = None
         self.logged_in = False
+        self.auth_username = None
+
+    def _validate_client_cert(self, profile):
+        cert = profile.get("client_cert")
+        key = profile.get("client_key")
+        if not cert and not key:
+            return None, None
+        if self.mode != "kubernetes":
+            raise K8sError("客户端证书认证仅支持 kubernetes 模式")
+        if not cert or not key:
+            raise K8sError("client_cert 与 client_key 必须成对配置")
+        cert_path = Path(cert).expanduser()
+        key_path = Path(key).expanduser()
+        if not cert_path.is_file():
+            raise K8sError(f"找不到客户端证书：{cert_path}")
+        if not key_path.is_file():
+            raise K8sError(f"找不到客户端私钥：{key_path}")
+        if stat.S_IMODE(key_path.stat().st_mode) & 0o077:
+            raise K8sError(f"客户端私钥权限过宽，请先 chmod 600 {key_path}")
+        return str(cert_path), str(key_path)
 
     def _request(self, method, path, **kwargs):
         if not path.startswith("/") or path.startswith("//") or ".." in path or "\\" in path:
@@ -171,10 +196,26 @@ class Client:
         digest = hashlib.sha256(identity.encode()).hexdigest()
         return self.config.parent / "sessions" / f"{digest}.json"
 
+    @staticmethod
+    def _jwt_claims(token):
+        try:
+            body = token.split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+            return claims if isinstance(claims, dict) else {}
+        except (IndexError, KeyError, ValueError, TypeError):
+            return {}
+
+    def resolved_username(self):
+        return self.auth_username or self.profile.get("username")
+
     def login(self, force=False):
         if self.logged_in and not force:
             return
         if self.mode == "kubernetes":
+            if self.client_cert and self.client_key:
+                self.session.cert = (self.client_cert, self.client_key)
+                self.logged_in = True
+                return
             self.session.headers["Authorization"] = "Bearer " + secret_value(self.profile, "token")
             self.logged_in = True
             return
@@ -184,6 +225,8 @@ class Client:
             cached = read_private(path)
             if cached.get("expires_at", 0) > time.time() + 30 and cached.get("token"):
                 self.session.cookies.set("token", cached["token"])
+                claims = self._jwt_claims(cached["token"])
+                self.auth_username = claims.get("username") or claims.get("sub")
                 self.logged_in = True
                 return
         if not self.profile.get("username"):
@@ -197,12 +240,13 @@ class Client:
         if response.status_code not in (200, 302) or not tokens:
             raise K8sError(f"KubeSphere 登录失败（HTTP {response.status_code}）；未输出响应正文")
         token = tokens[-1]
-        # JWT 仅解码有效期以控制缓存，认证有效性始终由服务端判断。
+        # JWT 仅解码有效期与用户标识，认证有效性始终由服务端判断。
+        claims = self._jwt_claims(token)
+        self.auth_username = claims.get("username") or claims.get("sub")
         expiry = time.time() + 300
         try:
-            body = token.split(".")[1]
-            expiry = min(float(json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))["exp"]), time.time() + 86400)
-        except (IndexError, KeyError, ValueError, TypeError):
+            expiry = min(float(claims["exp"]), time.time() + 86400)
+        except (KeyError, ValueError, TypeError):
             pass
         private_json(path, {"token": token, "expires_at": expiry})
         self.logged_in = True

@@ -460,6 +460,117 @@ class PrivacyTest(unittest.TestCase):
             self.assertEqual(data["profiles"]["new"]["password"], "NEW-SECRET")
             self.assertNotIn("SECRET", output.getvalue() + error.getvalue())
 
+    def test_config_import_kubeconfig_with_client_cert_and_ca(self):
+        import base64
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg_path = tmp_dir / "config.json"
+            kc_path = tmp_dir / "kubeconfig.yaml"
+            ca_b64 = base64.b64encode(b"CA-PEM").decode()
+            cert_b64 = base64.b64encode(b"CERT-PEM").decode()
+            key_b64 = base64.b64encode(b"KEY-PEM").decode()
+            kc_path.write_text(f"""
+apiVersion: v1
+kind: Config
+current-context: dev@local
+clusters:
+- name: local
+  cluster:
+    certificate-authority-data: {ca_b64}
+    server: https://10.233.0.1:443
+contexts:
+- name: dev@local
+  context:
+    cluster: local
+    namespace: ops
+    user: dev
+users:
+- name: dev
+  user:
+    client-certificate-data: {cert_b64}
+    client-key-data: {key_b64}
+""", encoding="utf-8")
+            output, error = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+                code = main(["--config", str(cfg_path), "config", "import-kubeconfig", "k8s-52",
+                             "--kubeconfig", str(kc_path), "--default"])
+            self.assertEqual(code, 0)
+            data = read_private(cfg_path)
+            prof = data["profiles"]["k8s-52"]
+            self.assertEqual(prof["mode"], "kubernetes")
+            self.assertEqual(prof["url"], "https://10.233.0.1:443")
+            self.assertEqual(prof["namespace"], "ops")
+            self.assertEqual(Path(prof["ca_file"]).read_text(encoding="utf-8"), "CA-PEM")
+            self.assertEqual(Path(prof["client_cert"]).read_text(encoding="utf-8"), "CERT-PEM")
+            self.assertEqual(Path(prof["client_key"]).read_text(encoding="utf-8"), "KEY-PEM")
+            self.assertEqual(Path(prof["client_key"]).stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("KEY-PEM", output.getvalue() + error.getvalue())
+
+    def test_config_import_kubeconfig_rejects_exec_and_insecure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg_path = tmp_dir / "config.json"
+            kc_path = tmp_dir / "bad.yaml"
+            kc_path.write_text("""
+apiVersion: v1
+current-context: c
+clusters:
+- name: cl
+  cluster:
+    server: https://127.0.0.1:6443
+    insecure-skip-tls-verify: true
+contexts:
+- name: c
+  context:
+    cluster: cl
+    user: u
+users:
+- name: u
+  user:
+    token: tok
+""", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = main(["--config", str(cfg_path), "config", "import-kubeconfig", "bad", "--kubeconfig", str(kc_path)])
+            self.assertEqual(code, 1)
+
+    def test_config_fetch_kubeconfig_rewrites_cluster_ip_to_source_host(self):
+        import base64
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            private_json(cfg_path, {
+                "default_profile": "ks-dev",
+                "profiles": {"ks-dev": {"url": "http://172.18.163.52:30880", "mode": "kubesphere",
+                                        "username": "devuser", "password": "pw"}},
+            })
+            kc_yaml = f"""
+apiVersion: v1
+current-context: devuser@local
+clusters:
+- name: local
+  cluster:
+    certificate-authority-data: {base64.b64encode(b"CA").decode()}
+    server: https://10.233.0.1:443
+contexts:
+- name: devuser@local
+  context:
+    cluster: local
+    namespace: default
+    user: devuser
+users:
+- name: devuser
+  user:
+    client-certificate-data: {base64.b64encode(b"CERT").decode()}
+    client-key-data: {base64.b64encode(b"KEY").decode()}
+"""
+            with patch("bs_k8s.cli.Client.login"), patch("bs_k8s.cli.Client.request", return_value=kc_yaml), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = main(["--config", str(cfg_path), "config", "fetch-kubeconfig", "k8s-dev", "--from", "ks-dev"])
+            self.assertEqual(code, 0)
+            prof = read_private(cfg_path)["profiles"]["k8s-dev"]
+            self.assertEqual(prof["url"], "https://172.18.163.52:6443")
+            self.assertEqual(prof["mode"], "kubernetes")
+            self.assertEqual(Path(prof["client_key"]).read_text(encoding="utf-8"), "KEY")
+
 
 if __name__ == "__main__":
     unittest.main()

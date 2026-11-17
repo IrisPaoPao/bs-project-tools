@@ -27,9 +27,16 @@ bsq-k8s config add dev --url http://kubesphere.example.internal:30880 \
 bsq-k8s config add test --url http://kubesphere-test.example.internal:30880 \
   --username your-user --password-env BS_K8S_TEST_PASSWORD
 
-# 原生 API Server：Token 可来自环境变量或 --token-stdin。
+# 原生 API Server：Token 可来自环境变量或 --token-stdin，也支持客户端证书（mTLS）。
 bsq-k8s config add native --url https://kubernetes.example.internal:6443 \
   --mode kubernetes --token-env BS_K8S_NATIVE_TOKEN --ca-file /path/to/ca.crt
+
+# 或直接从 kubeconfig YAML 导入（支持客户端证书或 Token；集群内地址可用 --server 覆盖）：
+bsq-k8s config import-kubeconfig k8s-52 --kubeconfig /path/to/kubeconfig.yaml \
+  --server https://172.18.163.52:6443 --default
+
+# 或通过已登录的 KubeSphere 连接自动拉取用户客户端证书并保存为免登录连接：
+bsq-k8s config fetch-kubeconfig k8s-52 --from kubesphere-52 --default
 
 bsq-k8s config list
 bsq-k8s config use dev
@@ -147,7 +154,7 @@ bsq-k8s -n team delete job/finished-job
 
 ## 范围与验证
 
-本工具覆盖 REST 资源操作，尚不包含交互 exec、attach、cp、port-forward、节点 drain/eviction 或 kubeconfig 客户端证书/exec 插件认证。需要这些能力时使用独立维护的 kubectl，并先解决相应的连接认证；不回退到浏览器，也不把远程命令执行伪装成只读 HTTP。
+本工具覆盖 REST 资源操作，尚不包含交互 exec、attach、cp、port-forward、节点 drain/eviction 或 kubeconfig `exec` / `auth-provider` 插件认证。需要这些能力时使用独立维护的 kubectl，并先解决相应的连接认证；不回退到浏览器，也不把远程命令执行伪装成只读 HTTP。
 
 ```bash
 python3 -m unittest discover -s tests -v
