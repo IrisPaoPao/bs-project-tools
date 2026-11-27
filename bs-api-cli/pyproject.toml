@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bs-api-cli"
+version = "0.1.0"
+description = "博思开放平台 / 行业应用 V2.0 加密接口与电子凭证调试 CLI（替代 Api-Tool-Plus）"
+requires-python = ">=3.10"
+dependencies = ["requests>=2.31,<3", "pycryptodome>=3.20,<4"]
+
+[project.scripts]
+bsq-api = "bs_api.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["bs_api*"]
