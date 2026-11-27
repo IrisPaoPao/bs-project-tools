@@ -345,6 +345,183 @@ class ImageAndRolloutTest(unittest.TestCase):
             wait_rollout(client, PATH, timeout=0)
         self.assertEqual([c["method"] for c in client.calls], ["GET"])
 
+    def test_rollout_status_wait_defaults_and_initial_delay_validation(self):
+        args = parse_args(["rollout", "status", "deploy/assembly", "--wait"])
+        self.assertEqual((args.wait, args.wait_timeout, args.interval, args.initial_delay), (True, 600, 15, 0))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(["rollout", "status", "deploy/assembly", "--wait", "--initial-delay", "-1"])
+
+    def test_wait_rollout_initial_delay_sleeps_before_first_poll(self):
+        client = FakeClient()
+        slept = []
+        now = [100.0]
+
+        def fake_sleep(seconds):
+            slept.append(seconds)
+            now[0] += seconds
+
+        with patch("bs_k8s.operations.time.monotonic", side_effect=lambda: now[0]), \
+             patch("bs_k8s.operations.time.sleep", side_effect=fake_sleep):
+            result = wait_rollout(client, PATH, timeout=600, interval=15, initial_delay=180)
+        self.assertTrue(result["ready"])
+        self.assertEqual(slept, [180])
+        self.assertEqual([c["method"] for c in client.calls], ["GET"])
+
+    def test_wait_rollout_fails_fast_on_paused_and_ondelete(self):
+        paused_client = FakeClient()
+        paused_client.objects[PATH]["spec"]["paused"] = True
+        with patch("bs_k8s.operations.time.sleep") as sleep_mock:
+            with self.assertRaises(K8sError) as raised:
+                wait_rollout(paused_client, PATH)
+        self.assertIn("暂停", str(raised.exception))
+        sleep_mock.assert_not_called()
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(K8sError) as status_err:
+            run(parse_args(["rollout", "status", "deploy/assembly", "-n", "dev"]), paused_client)
+        self.assertIn("暂停", str(status_err.exception))
+
+        sts_path = "/apis/apps/v1/namespaces/dev/statefulsets/assembly"
+        sts = deployment("StatefulSet")
+        sts["spec"]["updateStrategy"] = {"type": "OnDelete"}
+        sts["status"].update({"updatedReplicas": 0, "currentRevision": "rev1", "updateRevision": "rev2"})
+        sts_client = FakeClient()
+        sts_client.objects = {sts_path: sts}
+        with patch("bs_k8s.operations.time.sleep") as sleep_mock, self.assertRaises(K8sError) as sts_err:
+            wait_rollout(sts_client, sts_path)
+        self.assertIn("OnDelete", str(sts_err.exception))
+        sleep_mock.assert_not_called()
+
+        ds_path = "/apis/apps/v1/namespaces/dev/daemonsets/assembly"
+        ds = deployment("DaemonSet")
+        ds["spec"]["updateStrategy"] = {"type": "OnDelete"}
+        ds["status"] = {"observedGeneration": 3, "desiredNumberScheduled": 2,
+                        "updatedNumberScheduled": 1, "numberReady": 2, "numberAvailable": 2}
+        ds_client = FakeClient()
+        ds_client.objects = {ds_path: ds}
+        with patch("bs_k8s.operations.time.sleep") as sleep_mock, self.assertRaises(K8sError) as ds_err:
+            wait_rollout(ds_client, ds_path)
+        self.assertIn("OnDelete", str(ds_err.exception))
+        sleep_mock.assert_not_called()
+
+    def test_wait_rollout_fails_fast_on_new_deployment_pod_error(self):
+        rs = deployment("ReplicaSet")
+        rs["metadata"].update({"name": "assembly-rs-3", "uid": "rs-uid-3",
+                               "annotations": {"deployment.kubernetes.io/revision": "3"},
+                               "ownerReferences": [{"uid": "uid-1", "controller": True}]})
+        cases = [
+            ("pod-init", {"initContainerStatuses": [{"name": "business", "state": {"waiting": {"reason": "ImagePullBackOff", "message": "secret-registry-info"}}}]},
+             ["pod-init", "business", "ImagePullBackOff"], ["secret-registry-info"]),
+            ("pod-main", {"containerStatuses": [{"name": "runtime", "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]},
+             ["pod-main", "runtime", "CrashLoopBackOff"], []),
+            ("pod-failed", {"phase": "Failed", "reason": "Evicted"},
+             ["pod-failed", "Evicted"], []),
+        ]
+        for pod_name, pod_status, expected, forbidden in cases:
+            with self.subTest(pod_name=pod_name):
+                client = FakeClient()
+                client.objects[PATH]["status"]["updatedReplicas"] = 0
+                client.objects["/apis/apps/v1/namespaces/dev/replicasets/assembly-rs-3"] = copy.deepcopy(rs)
+                client.objects[f"/api/v1/namespaces/dev/pods/{pod_name}"] = {
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": pod_name, "namespace": "dev",
+                                 "ownerReferences": [{"uid": "rs-uid-3", "controller": True}]},
+                    "status": pod_status,
+                }
+                with patch("bs_k8s.operations.time.sleep") as sleep_mock, self.assertRaises(K8sError) as raised:
+                    wait_rollout(client, PATH, timeout=600, interval=15)
+                msg = str(raised.exception)
+                for text in expected:
+                    self.assertIn(text, msg)
+                for text in forbidden:
+                    self.assertNotIn(text, msg)
+                sleep_mock.assert_not_called()
+
+    def test_wait_rollout_ignores_old_or_terminating_pod_errors_and_403(self):
+        rs_old = deployment("ReplicaSet")
+        rs_old["metadata"].update({"name": "assembly-rs-2", "uid": "rs-uid-2",
+                                   "annotations": {"deployment.kubernetes.io/revision": "2"},
+                                   "ownerReferences": [{"uid": "uid-1", "controller": True}]})
+        rs_new = deployment("ReplicaSet")
+        rs_new["metadata"].update({"name": "assembly-rs-3", "uid": "rs-uid-3",
+                                   "annotations": {"deployment.kubernetes.io/revision": "3"},
+                                   "ownerReferences": [{"uid": "uid-1", "controller": True}]})
+
+        class TwoStepClient(FakeClient):
+            def __init__(self, forbid_pods=False):
+                super().__init__()
+                self.polls = 0
+                self.forbid_pods = forbid_pods
+
+            def request(self, method, path, *, body=None, params=None, content_type=None, **kwargs):
+                if method == "GET" and path == PATH:
+                    self.polls += 1
+                    if self.polls >= 2:
+                        self.objects[PATH]["status"]["updatedReplicas"] = 1
+                if method == "GET" and path.endswith("/pods") and self.forbid_pods:
+                    raise ApiError(403, method, path)
+                return super().request(method, path, body=body, params=params, content_type=content_type, **kwargs)
+
+        for forbid_pods in (False, True):
+            with self.subTest(forbid_pods=forbid_pods):
+                client = TwoStepClient(forbid_pods=forbid_pods)
+                client.objects[PATH]["status"]["updatedReplicas"] = 0
+                client.objects["/apis/apps/v1/namespaces/dev/replicasets/assembly-rs-2"] = copy.deepcopy(rs_old)
+                client.objects["/apis/apps/v1/namespaces/dev/replicasets/assembly-rs-3"] = copy.deepcopy(rs_new)
+                client.objects["/api/v1/namespaces/dev/pods/pod-old"] = {
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "pod-old", "namespace": "dev",
+                                 "ownerReferences": [{"uid": "rs-uid-2", "controller": True}]},
+                    "status": {"containerStatuses": [{"name": "runtime", "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]},
+                }
+                client.objects["/api/v1/namespaces/dev/pods/pod-terminating"] = {
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "pod-terminating", "namespace": "dev",
+                                 "deletionTimestamp": "2026-11-27T00:00:00Z",
+                                 "ownerReferences": [{"uid": "rs-uid-3", "controller": True}]},
+                    "status": {"containerStatuses": [{"name": "runtime", "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]},
+                }
+                slept = []
+                now = [0.0]
+
+                def fake_sleep(seconds):
+                    slept.append(seconds)
+                    now[0] += seconds
+
+                with patch("bs_k8s.operations.time.monotonic", side_effect=lambda: now[0]), \
+                     patch("bs_k8s.operations.time.sleep", side_effect=fake_sleep):
+                    result = wait_rollout(client, PATH, timeout=600, interval=15)
+                self.assertTrue(result["ready"])
+                self.assertEqual(slept, [15])
+
+    def test_wait_rollout_fails_fast_on_new_statefulset_pod_error_only(self):
+        sts_path = "/apis/apps/v1/namespaces/dev/statefulsets/assembly"
+        sts = deployment("StatefulSet")
+        sts["metadata"]["uid"] = "sts-1"
+        sts["status"].update({"updatedReplicas": 0, "currentRevision": "rev-1", "updateRevision": "rev-2"})
+        client = FakeClient()
+        client.objects = {
+            sts_path: sts,
+            "/api/v1/namespaces/dev/pods/sts-0": {
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "sts-0", "namespace": "dev",
+                             "labels": {"controller-revision-hash": "rev-1"},
+                             "ownerReferences": [{"uid": "sts-1", "controller": True}]},
+                "status": {"containerStatuses": [{"name": "runtime", "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]},
+            },
+            "/api/v1/namespaces/dev/pods/sts-1": {
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "sts-1", "namespace": "dev",
+                             "labels": {"controller-revision-hash": "rev-2"},
+                             "ownerReferences": [{"uid": "sts-1", "controller": True}]},
+                "status": {"containerStatuses": [{"name": "runtime", "state": {"waiting": {"reason": "CreateContainerConfigError"}}}]},
+            },
+        }
+        with patch("bs_k8s.operations.time.sleep") as sleep_mock, self.assertRaises(K8sError) as raised:
+            wait_rollout(client, sts_path)
+        self.assertIn("sts-1", str(raised.exception))
+        self.assertIn("CreateContainerConfigError", str(raised.exception))
+        self.assertNotIn("sts-0", str(raised.exception))
+        sleep_mock.assert_not_called()
+
     def test_history_filters_by_owner_uid_not_labels(self):
         client = FakeClient()
         for name, uid in (("owned", "uid-1"), ("foreign", "other")):

@@ -127,12 +127,13 @@ DATABASE_PASSWORD:
 
 ```bash
 bsq-k8s -n team rollout status deploy/my-service
-bsq-k8s -n team rollout status deploy/my-service --wait --wait-timeout 300
+bsq-k8s -n team rollout status deploy/my-service --wait --wait-timeout 600 --interval 15
+bsq-k8s -n team rollout status deploy/my-service --wait --initial-delay 180
 bsq-k8s -n team rollout history deploy/my-service
 bsq-k8s -n team rollout undo deploy/my-service --revision 12
 ```
 
-`status` 支持 Deployment、StatefulSet、DaemonSet：核对 observedGeneration、新副本和就绪状态；Deployment 还检查旧副本退出。未完成/失败/超时返回非零。StatefulSet partition 按策略判断；OnDelete 不自动删 Pod。等待结束只代表 Kubernetes 发布状态，业务接口仍需单独验证。等待时多次 GET，不重复提交变更。
+`status` 支持 Deployment、StatefulSet、DaemonSet：核对 observedGeneration、新副本和就绪状态；Deployment 还检查旧副本退出。`--wait` 默认超时 600 秒、每 15 秒轮询一次，支持通过 `--initial-delay` 延迟首次检查；若新 Pod 出现镜像拉取失败、配置错误、反复崩溃等明确异常，或遇到发布暂停、`OnDelete` 策略，会提前失败退出而非空等到超时。未完成/失败/超时返回非零。StatefulSet partition 按策略判断；OnDelete 不自动删 Pod。等待结束只代表 Kubernetes 发布状态，业务接口仍需单独验证。等待时多次 GET，不重复提交变更。
 
 `history/undo` 目前只支持 Deployment，按 ReplicaSet owner UID 过滤，必须明确 revision。回滚恢复历史完整 Pod 模板，包括普通/初始化镜像、环境变量和挂载，不只是镜像 tag；不会恢复外部 ConfigMap/Secret 内容，也不修改副本数。被清理的历史不能回滚。恢复后会形成新的 Deployment revision。
 

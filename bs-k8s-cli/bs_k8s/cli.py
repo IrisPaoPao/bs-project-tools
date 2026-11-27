@@ -143,8 +143,9 @@ def parser():
     status = command("status", "检查或等待发布完成", rolls)
     status.add_argument("target")
     status.add_argument("--wait", action="store_true")
-    status.add_argument("--wait-timeout", type=positive, default=300)
-    status.add_argument("--interval", type=positive, default=3)
+    status.add_argument("--wait-timeout", type=positive, default=600, help="等待发布完成的超时秒数，默认 600")
+    status.add_argument("--interval", type=positive, default=15, help="轮询间隔秒数，默认 15")
+    status.add_argument("--initial-delay", type=integer, default=0, help="首次检查前的等待秒数，默认 0")
     command("history", "查询 Deployment ReplicaSet 历史", rolls).add_argument("target")
     undo = command("undo", "恢复指定 revision 的完整 Pod 模板", rolls)
     undo.add_argument("target")
@@ -657,13 +658,13 @@ def run(args, client=None):
             op = args.rollout_command
             if op == "status":
                 if args.wait:
-                    result = wait_rollout(client, path, args.wait_timeout, args.interval)
+                    result = wait_rollout(client, path, args.wait_timeout, args.interval, args.initial_delay)
                 else:
                     ready, message, failed = rollout_state(current)
                     result = {"ready": ready, "message": message, "failed": failed, "businessVerified": False}
                     emit(result, args)
                     if not ready:
-                        raise K8sError("发布尚未完成；可用 --wait 等待")
+                        raise K8sError(message if failed else "发布尚未完成；可用 --wait 等待")
                     return
             else:
                 history = deployment_history(client, current, segment(args.namespace))

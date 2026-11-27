@@ -3,10 +3,21 @@
 import re
 import time
 
-from .client import ApiError, K8sError, clone
+from .client import ApiError, K8sError, clone, segment
 
 
 WORKLOADS = {"Deployment", "StatefulSet", "DaemonSet"}
+
+POD_FATAL_WAITING_REASONS = {
+    "ImagePullBackOff",
+    "ErrImagePull",
+    "ImageInspectError",
+    "CrashLoopBackOff",
+    "CreateContainerConfigError",
+    "CreateContainerError",
+    "InvalidImageName",
+    "RunContainerError",
+}
 
 
 def write(client, method, path, *, body, execute=False, content_type=None, params=None):
@@ -97,7 +108,7 @@ def rollout_state(resource):
     if kind not in WORKLOADS:
         raise K8sError("rollout status 只支持 Deployment、StatefulSet、DaemonSet")
     if spec.get("paused"):
-        return False, "发布已暂停", False
+        return False, "发布已暂停", True
     if status.get("observedGeneration", 0) < resource["metadata"].get("generation", 1):
         return False, "控制器尚未处理最新配置", False
     for condition in status.get("conditions", []):
@@ -112,7 +123,7 @@ def rollout_state(resource):
         desired = status.get("desiredNumberScheduled", 0)
         done = status.get("updatedNumberScheduled", 0) == desired and status.get("numberAvailable", 0) >= desired and status.get("numberReady", 0) >= desired
         if not done and spec.get("updateStrategy", {}).get("type") == "OnDelete":
-            return False, "OnDelete 策略需另行授权删除旧 Pod", False
+            return False, "OnDelete 策略需另行授权删除旧 Pod", True
         return done, f"期望 {desired}，已更新 {status.get('updatedNumberScheduled', 0)}，就绪 {status.get('numberReady', 0)}", False
     desired = spec.get("replicas", 1)
     strategy = spec.get("updateStrategy", {})
@@ -122,12 +133,93 @@ def rollout_state(resource):
     if partition == 0 and desired > 0:
         done = done and bool(status.get("updateRevision")) and status.get("currentRevision") == status.get("updateRevision")
     if not done and strategy.get("type") == "OnDelete":
-        return False, "OnDelete 策略需另行授权删除旧 Pod", False
+        return False, "OnDelete 策略需另行授权删除旧 Pod", True
     return done, f"期望 {desired}，就绪 {status.get('readyReplicas', 0)}，已更新 {status.get('updatedReplicas', 0)}，partition={partition}", False
 
 
-def wait_rollout(client, path, timeout=300, interval=3):
+def _has_controller_owner(pod, owner_uids):
+    return any(ref.get("controller") and ref.get("uid") in owner_uids
+               for ref in pod.get("metadata", {}).get("ownerReferences", []))
+
+
+def _workload_pod_failure(client, resource):
+    # 只检查最新修订且未终止的 Pod，避免把旧版本或正在退出的 Pod 异常当成本次发布失败。
+    kind = resource.get("kind")
+    metadata = resource.get("metadata", {})
+    status = resource.get("status", {})
+    namespace = metadata.get("namespace")
+    uid = metadata.get("uid")
+    if kind not in WORKLOADS or not namespace or not uid:
+        return None
+    if status.get("observedGeneration", 0) < metadata.get("generation", 1):
+        return None
+    encoded_ns = segment(namespace)
+    try:
+        owner_uids = {uid}
+        if kind == "Deployment":
+            history = deployment_history(client, resource, encoded_ns)
+            if not history:
+                return None
+            target_rev = metadata.get("annotations", {}).get("deployment.kubernetes.io/revision")
+            if target_rev:
+                owner_uids = {
+                    item["metadata"]["uid"] for item in history
+                    if item.get("metadata", {}).get("annotations", {}).get("deployment.kubernetes.io/revision") == str(target_rev)
+                    and item.get("metadata", {}).get("uid")
+                }
+                if not owner_uids:
+                    return None
+            else:
+                latest_uid = history[-1].get("metadata", {}).get("uid")
+                if not latest_uid:
+                    return None
+                owner_uids = {latest_uid}
+        match_labels = resource.get("spec", {}).get("selector", {}).get("matchLabels") or {}
+        params = {"labelSelector": ",".join(f"{k}={v}" for k, v in sorted(match_labels.items()))} if match_labels else None
+        pods = client.list(f"/api/v1/namespaces/{encoded_ns}/pods", params=params)["items"]
+    except ApiError as exc:
+        if exc.status in (403, 404):
+            return None
+        raise
+    update_rev = status.get("updateRevision") if kind == "StatefulSet" else None
+    if kind == "StatefulSet" and not update_rev:
+        return None
+    expected_gen = str(metadata.get("generation", 1))
+    candidates = []
+    for pod in pods:
+        pod_meta = pod.get("metadata", {})
+        if pod_meta.get("deletionTimestamp"):
+            continue
+        if not _has_controller_owner(pod, owner_uids):
+            continue
+        labels = pod_meta.get("labels", {})
+        if kind == "StatefulSet" and labels.get("controller-revision-hash") != update_rev:
+            continue
+        if kind == "DaemonSet":
+            pod_gen = labels.get("pod-template-generation")
+            if pod_gen is not None and pod_gen != expected_gen:
+                continue
+        candidates.append(pod)
+    for pod in candidates:
+        pod_name = pod.get("metadata", {}).get("name", "<unknown>")
+        pod_status = pod.get("status", {})
+        for c_status in [*pod_status.get("initContainerStatuses", []), *pod_status.get("containerStatuses", [])]:
+            reason = c_status.get("state", {}).get("waiting", {}).get("reason")
+            if reason in POD_FATAL_WAITING_REASONS:
+                container_name = c_status.get("name", "<unknown>")
+                return f"新 Pod {pod_name} 容器 {container_name} 异常（{reason}）；已停止等待，请检查 events/logs，未取消发布也未重新提交"
+        if pod_status.get("phase") == "Failed":
+            pod_reason = pod_status.get("reason") or "Failed"
+            return f"新 Pod {pod_name} 状态失败（{pod_reason}）；已停止等待，请检查 events/logs，未取消发布也未重新提交"
+    return None
+
+
+def wait_rollout(client, path, timeout=600, interval=15, initial_delay=0):
     deadline = time.monotonic() + timeout
+    if initial_delay > 0:
+        delay = min(initial_delay, max(0, deadline - time.monotonic()))
+        if delay > 0:
+            time.sleep(delay)
     while True:
         resource = client.request("GET", path)
         ready, message, failed = rollout_state(resource)
@@ -138,7 +230,13 @@ def wait_rollout(client, path, timeout=300, interval=3):
                     "generation": resource["metadata"].get("generation"), "businessVerified": False}
         if time.monotonic() >= deadline:
             raise K8sError(f"等待超时：{message}；未取消发布，也未重新提交")
-        time.sleep(min(interval, max(0, deadline - time.monotonic())))
+        pod_error = _workload_pod_failure(client, resource)
+        if pod_error:
+            raise K8sError(pod_error)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise K8sError(f"等待超时：{message}；未取消发布，也未重新提交")
+        time.sleep(min(interval, remaining))
 
 
 def deployment_history(client, resource, namespace):
