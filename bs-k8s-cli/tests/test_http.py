@@ -48,6 +48,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {"kind": "PodList", "metadata": {"continue": "next"}, "items": [{"metadata": {"name": "one"}}]})
         elif self.path == "/api/v1/pods?limit=500&continue=next":
             self.reply(200, {"kind": "PodList", "metadata": {}, "items": [{"metadata": {"name": "two"}}]})
+        elif self.path in getattr(self.server, "forbidden_paths", ()):
+            self.reply(403, {"message": "forbidden"})
         elif self.path == "/apis":
             self.reply(200, "console-app", content_type="text/html")
         elif self.path == "/apis/":
@@ -82,6 +84,7 @@ class HttpTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.server.seen = []
+        self.server.forbidden_paths = set()
         self.cfg = Path(self.tmp.name) / "config.json"
 
     def client(self, **overrides):
@@ -144,6 +147,27 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(client.resolve("po")["name"], "pods")
         self.assertEqual(client.resolve("deploy")["apiVersion"], "apps/v1")
         self.assertEqual(len(client.discover()), 2)
+
+    def test_discovery_falls_back_to_builtin_standards_on_403(self):
+        self.server.forbidden_paths = {"/apis/"}
+        client = self.client()
+        self.assertEqual(client.resolve("deploy")["apiVersion"], "apps/v1")
+        self.assertEqual(client.resolve("cj")["apiVersion"], "batch/v1")
+        pods = [item for item in client.discover() if item["apiVersion"] == "v1" and item["name"] == "pods"]
+        self.assertEqual(len(pods), 1)
+        self.assertEqual(client.resolve("po")["name"], "pods")
+
+    def test_versioned_resolve_falls_back_for_known_group_on_403(self):
+        self.server.forbidden_paths = {"/apis/apps/v1"}
+        client = self.client()
+        self.assertEqual(client.resolve("deployments", "apps/v1")["name"], "deployments")
+
+    def test_versioned_resolve_raises_403_for_unknown_group(self):
+        self.server.forbidden_paths = {"/apis/custom.example.com/v1"}
+        client = self.client()
+        with self.assertRaises(ApiError) as raised:
+            client.resolve("widgets", "custom.example.com/v1")
+        self.assertEqual(raised.exception.status, 403)
 
     def test_network_error_does_not_retry_or_print_exception_payload(self):
         client = self.client(mode="kubernetes", token="native-test-token")

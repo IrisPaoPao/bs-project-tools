@@ -492,6 +492,52 @@ class ImageAndRolloutTest(unittest.TestCase):
                 self.assertTrue(result["ready"])
                 self.assertEqual(slept, [15])
 
+    def test_wait_rollout_ignores_historical_failed_pod_when_active_pod_exists(self):
+        rs_new = deployment("ReplicaSet")
+        rs_new["metadata"].update({"name": "assembly-rs-3", "uid": "rs-uid-3",
+                                   "annotations": {"deployment.kubernetes.io/revision": "3"},
+                                   "ownerReferences": [{"uid": "uid-1", "controller": True}]})
+
+        class TwoStepClient(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.polls = 0
+
+            def request(self, method, path, *, body=None, params=None, content_type=None, **kwargs):
+                if method == "GET" and path == PATH:
+                    self.polls += 1
+                    if self.polls >= 2:
+                        self.objects[PATH]["status"]["updatedReplicas"] = 1
+                return super().request(method, path, body=body, params=params, content_type=content_type, **kwargs)
+
+        client = TwoStepClient()
+        client.objects[PATH]["status"]["updatedReplicas"] = 0
+        client.objects["/apis/apps/v1/namespaces/dev/replicasets/assembly-rs-3"] = rs_new
+        client.objects["/api/v1/namespaces/dev/pods/pod-evicted"] = {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "pod-evicted", "namespace": "dev",
+                         "ownerReferences": [{"uid": "rs-uid-3", "controller": True}]},
+            "status": {"phase": "Failed", "reason": "Evicted"},
+        }
+        client.objects["/api/v1/namespaces/dev/pods/pod-starting"] = {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "pod-starting", "namespace": "dev",
+                         "ownerReferences": [{"uid": "rs-uid-3", "controller": True}]},
+            "status": {"phase": "Pending", "containerStatuses": [{"name": "runtime", "state": {"waiting": {"reason": "ContainerCreating"}}}]},
+        }
+        slept = []
+        now = [0.0]
+
+        def fake_sleep(seconds):
+            slept.append(seconds)
+            now[0] += seconds
+
+        with patch("bs_k8s.operations.time.monotonic", side_effect=lambda: now[0]), \
+             patch("bs_k8s.operations.time.sleep", side_effect=fake_sleep):
+            result = wait_rollout(client, PATH, timeout=600, interval=15)
+        self.assertTrue(result["ready"])
+        self.assertEqual(slept, [15])
+
     def test_wait_rollout_fails_fast_on_new_statefulset_pod_error_only(self):
         sts_path = "/apis/apps/v1/namespaces/dev/statefulsets/assembly"
         sts = deployment("StatefulSet")

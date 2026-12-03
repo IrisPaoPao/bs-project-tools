@@ -134,6 +134,80 @@ def segment(value):
     return quote(value, safe="")
 
 
+def _builtin_group(api_version, specs):
+    base = "/api/v1" if api_version == "v1" else f"/apis/{api_version}"
+    return [
+        {
+            "name": name,
+            "singularName": singular,
+            "kind": kind,
+            "namespaced": namespaced,
+            "shortNames": list(shorts),
+            "apiVersion": api_version,
+            "base": base,
+        }
+        for name, singular, kind, namespaced, shorts in specs
+    ]
+
+
+# 低权限账号可能缺少集群级 discovery 权限但有命名空间资源权限；仅在 discovery 接口返回 403 时回退。
+_BUILTIN_STANDARD_GROUPS = {
+    "v1": _builtin_group("v1", [
+        ("pods", "pod", "Pod", True, ("po",)),
+        ("services", "service", "Service", True, ("svc",)),
+        ("configmaps", "configmap", "ConfigMap", True, ("cm",)),
+        ("secrets", "secret", "Secret", True, ()),
+        ("events", "event", "Event", True, ("ev",)),
+        ("endpoints", "endpoints", "Endpoints", True, ("ep",)),
+        ("serviceaccounts", "serviceaccount", "ServiceAccount", True, ("sa",)),
+        ("persistentvolumeclaims", "persistentvolumeclaim", "PersistentVolumeClaim", True, ("pvc",)),
+        ("replicationcontrollers", "replicationcontroller", "ReplicationController", True, ("rc",)),
+        ("namespaces", "namespace", "Namespace", False, ("ns",)),
+        ("nodes", "node", "Node", False, ("no",)),
+        ("persistentvolumes", "persistentvolume", "PersistentVolume", False, ("pv",)),
+    ]),
+    "apps/v1": _builtin_group("apps/v1", [
+        ("deployments", "deployment", "Deployment", True, ("deploy",)),
+        ("statefulsets", "statefulset", "StatefulSet", True, ("sts",)),
+        ("daemonsets", "daemonset", "DaemonSet", True, ("ds",)),
+        ("replicasets", "replicaset", "ReplicaSet", True, ("rs",)),
+    ]),
+    "batch/v1": _builtin_group("batch/v1", [
+        ("jobs", "job", "Job", True, ()),
+        ("cronjobs", "cronjob", "CronJob", True, ("cj",)),
+    ]),
+    "networking.k8s.io/v1": _builtin_group("networking.k8s.io/v1", [
+        ("ingresses", "ingress", "Ingress", True, ("ing",)),
+        ("networkpolicies", "networkpolicy", "NetworkPolicy", True, ("netpol",)),
+    ]),
+    "rbac.authorization.k8s.io/v1": _builtin_group("rbac.authorization.k8s.io/v1", [
+        ("roles", "role", "Role", True, ()),
+        ("rolebindings", "rolebinding", "RoleBinding", True, ()),
+        ("clusterroles", "clusterrole", "ClusterRole", False, ()),
+        ("clusterrolebindings", "clusterrolebinding", "ClusterRoleBinding", False, ()),
+    ]),
+    "storage.k8s.io/v1": _builtin_group("storage.k8s.io/v1", [
+        ("storageclasses", "storageclass", "StorageClass", False, ("sc",)),
+    ]),
+}
+
+BUILTIN_STANDARD_RESOURCES = [item for group in _BUILTIN_STANDARD_GROUPS.values() for item in group]
+
+BUILTIN_VERSIONED_RESOURCES = {
+    **_BUILTIN_STANDARD_GROUPS,
+    "metrics.k8s.io/v1beta1": _builtin_group("metrics.k8s.io/v1beta1", [
+        ("pods", "pod", "PodMetrics", True, ()),
+        ("nodes", "node", "NodeMetrics", False, ()),
+    ]),
+    "autoscaling/v1": _builtin_group("autoscaling/v1", [
+        ("horizontalpodautoscalers", "horizontalpodautoscaler", "HorizontalPodAutoscaler", True, ("hpa",)),
+    ]),
+    "autoscaling/v2": _builtin_group("autoscaling/v2", [
+        ("horizontalpodautoscalers", "horizontalpodautoscaler", "HorizontalPodAutoscaler", True, ("hpa",)),
+    ]),
+}
+
+
 class Client:
     def __init__(self, profile, *, name="default", config=None, timeout=20, session=None):
         self.profile = profile
@@ -297,23 +371,48 @@ class Client:
         if self.resources is not None:
             return self.resources
         versions = ["v1"]
+        apis_forbidden = False
         # KubeSphere console 的代理路由要求尾部斜线；/apis 会落到前端 HTML。
-        for group in self.request("GET", "/apis/").get("groups", []):
+        try:
+            groups = self.request("GET", "/apis/").get("groups", [])
+        except ApiError as exc:
+            if exc.status != 403:
+                raise
+            apis_forbidden = True
+            groups = []
+        for group in groups:
             preferred = group.get("preferredVersion", {}).get("groupVersion")
             if preferred:
                 versions.append(preferred)
         resources = []
+        forbidden_versions = set()
         for version in versions:
             path = "/api/v1" if version == "v1" else "/apis/" + version
             try:
                 listing = self.request("GET", path)
             except ApiError as exc:
-                if exc.status in (403, 404, 503):
+                if exc.status == 403:
+                    forbidden_versions.add(version)
+                    continue
+                if exc.status in (404, 503):
                     continue
                 raise
             for item in listing.get("resources", []):
                 if "/" not in item["name"]:
                     resources.append({**item, "apiVersion": version, "base": path})
+        # 低权限账号无集群级 discovery 权限时，保留已成功获取的资源，仅用内置标准表补齐被 403 拒绝的部分。
+        seen = {(item["apiVersion"], item["name"]) for item in resources}
+        if apis_forbidden:
+            for item in BUILTIN_STANDARD_RESOURCES:
+                if (item["apiVersion"], item["name"]) not in seen:
+                    resources.append(dict(item))
+                    seen.add((item["apiVersion"], item["name"]))
+        elif forbidden_versions:
+            for version in forbidden_versions:
+                for item in BUILTIN_VERSIONED_RESOURCES.get(version, ()):
+                    if (item["apiVersion"], item["name"]) not in seen:
+                        resources.append(dict(item))
+                        seen.add((item["apiVersion"], item["name"]))
         self.resources = resources
         return resources
 
@@ -327,8 +426,14 @@ class Client:
             if not re.fullmatch(r"[a-zA-Z0-9.-]+(?:/[a-zA-Z0-9]+)?", api_version):
                 raise K8sError("apiVersion 格式无效")
             base = "/api/v1" if api_version == "v1" else "/apis/" + api_version
-            choices = [{**x, "apiVersion": api_version, "base": base}
-                       for x in self.request("GET", base).get("resources", []) if "/" not in x["name"]]
+            try:
+                choices = [{**x, "apiVersion": api_version, "base": base}
+                           for x in self.request("GET", base).get("resources", []) if "/" not in x["name"]]
+            except ApiError as exc:
+                if exc.status == 403 and api_version in BUILTIN_VERSIONED_RESOURCES:
+                    choices = [dict(x) for x in BUILTIN_VERSIONED_RESOURCES[api_version]]
+                else:
+                    raise
         else:
             choices = self.discover()
         found = [x for x in choices if resource.lower() in

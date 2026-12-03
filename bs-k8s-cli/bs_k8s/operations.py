@@ -200,7 +200,10 @@ def _workload_pod_failure(client, resource):
             if pod_gen is not None and pod_gen != expected_gen:
                 continue
         candidates.append(pod)
-    for pod in candidates:
+    # 复用旧 ReplicaSet 或驱逐补建时，历史 Failed/Succeeded Pod 可能仍留存在同一 owner 下；
+    # 只要当前仍有活跃 Pod，就不把历史已结束 Pod 当成本次发布失败。
+    active_candidates = [pod for pod in candidates if pod.get("status", {}).get("phase") not in ("Failed", "Succeeded")]
+    for pod in active_candidates:
         pod_name = pod.get("metadata", {}).get("name", "<unknown>")
         pod_status = pod.get("status", {})
         for c_status in [*pod_status.get("initContainerStatuses", []), *pod_status.get("containerStatuses", [])]:
@@ -208,9 +211,13 @@ def _workload_pod_failure(client, resource):
             if reason in POD_FATAL_WAITING_REASONS:
                 container_name = c_status.get("name", "<unknown>")
                 return f"新 Pod {pod_name} 容器 {container_name} 异常（{reason}）；已停止等待，请检查 events/logs，未取消发布也未重新提交"
-        if pod_status.get("phase") == "Failed":
-            pod_reason = pod_status.get("reason") or "Failed"
-            return f"新 Pod {pod_name} 状态失败（{pod_reason}）；已停止等待，请检查 events/logs，未取消发布也未重新提交"
+    if not active_candidates:
+        for pod in candidates:
+            pod_name = pod.get("metadata", {}).get("name", "<unknown>")
+            pod_status = pod.get("status", {})
+            if pod_status.get("phase") == "Failed":
+                pod_reason = pod_status.get("reason") or "Failed"
+                return f"新 Pod {pod_name} 状态失败（{pod_reason}）；已停止等待，请检查 events/logs，未取消发布也未重新提交"
     return None
 
 
